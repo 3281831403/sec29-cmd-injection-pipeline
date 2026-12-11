@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
-import time
+import sys
 
 from . import Tally
 
 _MAGIC = "SG1"
-_ROW = ('id', 'stamp', 'actor', 'program', 'risk', 'argc',)
+_ROW = ("id", "stamp", "actor", "program", "risk", "argc")
+
+# Compact columnar wire format.  Records travel as six parallel arrays; the
+# group map travels as a flat ``[name, count, id, id, ...]`` list.  The
+# encoding carries no timestamps or other volatile fields, so the same batch
+# always produces exactly the same bytes.
+_FIELDS = ("actor", "program", "id", "risk", "stamp", "argc")
+_STRINGS = ("actor", "program")
 
 
 def build(records, tally=None):
@@ -17,7 +24,7 @@ def build(records, tally=None):
     groups = {}
     for record in records:
         tally.charge(1)
-        groups.setdefault(record["program"], []).append(record["id"])
+        groups.setdefault(sys.intern(record["program"]), []).append(record["id"])
     for ids in groups.values():
         ids.sort()
     return {
@@ -30,13 +37,43 @@ def build(records, tally=None):
 
 def serialize(index):
     """Write the table out as bytes."""
-    payload = {
-        "m": _MAGIC,
-        "built_at": round(time.time(), 6),
-        "records": [dict(record) for record in index["records"]],
-        "groups": {name: list(ids) for name, ids in index["groups"].items()},
-    }
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    records = index["records"]
+    payload = {"m": _MAGIC, "n": len(records)}
+    for field in _FIELDS:
+        payload[field] = [record[field] for record in records]
+    flat = []
+    for name in sorted(index["groups"]):
+        ids = index["groups"][name]
+        flat.append(name)
+        flat.append(len(ids))
+        flat.extend(ids)
+    payload["g"] = flat
+    return json.dumps(
+        payload, separators=(",", ":"), ensure_ascii=False, sort_keys=True
+    ).encode("utf-8")
+
+
+def _rows(payload):
+    count = payload["n"]
+    for name in _FIELDS:
+        if len(payload[name]) != count:
+            raise ValueError("ragged table payload")
+    rows = []
+    for position in range(count):
+        rows.append({name: payload[name][position] for name in _FIELDS})
+    return rows
+
+
+def _groups(payload):
+    flat = payload["g"]
+    groups = {}
+    at = 0
+    while at < len(flat):
+        name = flat[at]
+        width = flat[at + 1]
+        groups[name] = [int(rid) for rid in flat[at + 2:at + 2 + width]]
+        at += 2 + width
+    return groups
 
 
 def deserialize(data):
@@ -44,8 +81,8 @@ def deserialize(data):
     payload = json.loads(data.decode("utf-8"))
     if payload.get("m") != _MAGIC:
         raise ValueError("unknown table payload")
-    records = [dict(record) for record in payload["records"]]
-    groups = {name: [int(rid) for rid in ids] for name, ids in payload["groups"].items()}
+    records = _rows(payload)
+    groups = _groups(payload)
     return {
         "records": records,
         "by_id": {record["id"]: record for record in records},
